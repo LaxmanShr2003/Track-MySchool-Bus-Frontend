@@ -1,44 +1,19 @@
 import React, { useState, useEffect, useRef } from 'react';
-import axios from 'axios';
 import { FiPlus, FiEdit, FiTrash2, FiXCircle, FiEye, FiMapPin, FiNavigation, FiMap, FiCheckCircle, FiUserCheck } from 'react-icons/fi';
 import Button from '../components/Button';
 import Overlay from '../components/Overlay';
 import L from 'leaflet';
 import { MapContainer, TileLayer, Marker, Polyline, Popup } from 'react-leaflet';
 
-
 import ConfirmationModal from '../components/ConfirmationModal';
 import MessageModal from '../components/MessageModal';
 import { useToast } from '../contexts/ToastContext';
+import { useBusRouteController } from '../controller/busRoute/useBusRouteController';
 
-// --- API Client ---
-const apiBaseURL = import.meta.env.VITE_API_BASE_URL || 'http://192.168.1.7:3000/api';
-const apiHostURL = import.meta.env.VITE_API_HOST_URL || 'http://192.168.1.7:3000';
+// Import types from service layer
+import type { BusRoute, BusRouteFormData, Checkpoint, RouteAssignment } from '../services/busRouteService';
 
-const apiClient = axios.create({
-  baseURL: apiBaseURL,
-  timeout: 10000,
-});
-
-// --- Types ---
-interface Checkpoint {
-  id?: number;
-  lat: number;
-  lng: number;
-  label: string;
-  order: number;
-}
-
-interface RouteAssignment {
-  id?: number;
-  busId: string;
-  driverId: string;
-  studentId: string;
-  assignedDate: string;
-  endDate?: string;
-  assignmentStatus: 'ACTIVE' | 'INACTIVE' | 'COMPLETED';
-}
-
+// Additional types for other entities (these should eventually come from their respective services)
 interface Driver {
   id: number;
   name: string;
@@ -66,34 +41,6 @@ interface Student {
   status: 'ACTIVE' | 'INACTIVE';
   isAssigned?: boolean;
 }
-
-interface BusRoute {
-  id: number;
-  routeName: string;
-  startLat?: number;
-  endLng?: number;
-  startingPointName: string;
-  status: 'ACTIVE' | 'INACTIVE' | 'DRAFT';
-  createdAt: string;
-  updatedAt: string;
-  checkpoints?: Checkpoint[];
-  routeAssignment?: RouteAssignment[];
-}
-
-type BusRouteFormData = {
-  routeName: string;
-  startLat: string;
-  endLng: string;
-  startingPointName: string;
-  status: 'ACTIVE' | 'INACTIVE' | 'DRAFT';
-  checkpoints: Checkpoint[];
-  busId: string;
-  driverId: string;
-  studentIds: string[];
-  assignedDate: string;
-  endDate: string;
-  assignmentStatus: 'ACTIVE' | 'INACTIVE' | 'COMPLETED';
-};
 
 const emptyBusRoute: BusRouteFormData = {
   routeName: '',
@@ -129,15 +76,19 @@ interface LocationMapProps {
   onLocationSelect: (lat: number, lng: number, label: string) => void;
   title: string;
   onClose: () => void;
+  existingMarkers?: Array<{lat: number, lng: number, label: string, type: 'start' | 'checkpoint'}>;
 }
 
-const LocationMap: React.FC<LocationMapProps> = ({ onLocationSelect, title, onClose }) => {
+const LocationMap: React.FC<LocationMapProps> = ({ onLocationSelect, title, onClose, existingMarkers = [] }) => {
   const [map, setMap] = useState<any>(null);
   const [selectedLocation, setSelectedLocation] = useState<{lat: number, lng: number} | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [mapKey, setMapKey] = useState(0);
+  const [placeName, setPlaceName] = useState<string>('');
+  const [isLoadingPlaceName, setIsLoadingPlaceName] = useState(false);
   const mapContainerRef = useRef<HTMLDivElement>(null);
+  const markersRef = useRef<L.Marker[]>([]);
 
   useEffect(() => {
     // Generate a new key for the map container
@@ -178,20 +129,58 @@ const LocationMap: React.FC<LocationMapProps> = ({ onLocationSelect, title, onCl
           attribution: '© OpenStreetMap contributors'
         }).addTo(newMap);
 
+        // Add existing markers first
+        existingMarkers.forEach((markerData, index) => {
+          const marker = L.marker([markerData.lat, markerData.lng], {
+            icon: markerData.type === 'start' ? blueIcon : L.Icon.Default.prototype
+          }).addTo(newMap);
+          
+          // Add popup with label
+          marker.bindPopup(`<b>${markerData.type === 'start' ? 'Starting Point' : 'Checkpoint'}:</b> ${markerData.label}`);
+          markersRef.current.push(marker);
+        });
+
         // Add click event
-        newMap.on('click', (e: any) => {
+        newMap.on('click', async (e: any) => {
           const { lat, lng } = e.latlng;
           setSelectedLocation({ lat, lng });
+          setIsLoadingPlaceName(true);
+          setPlaceName('');
           
-          // Clear existing markers
-          newMap.eachLayer((layer: any) => {
-            if (layer instanceof L.Marker) {
-              newMap.removeLayer(layer);
+          // Get place name using reverse geocoding
+          try {
+            const response = await fetch(
+              `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&zoom=18&addressdetails=1`
+            );
+            const data = await response.json();
+            if (data.display_name) {
+              setPlaceName(data.display_name);
+            }
+          } catch (error) {
+            console.error('Failed to get place name:', error);
+            setPlaceName('Location selected');
+          } finally {
+            setIsLoadingPlaceName(false);
+          }
+          
+          // Clear only the temporary selection marker
+          markersRef.current.forEach(marker => {
+            if (marker.getLatLng().lat === selectedLocation?.lat && marker.getLatLng().lng === selectedLocation?.lng) {
+              newMap.removeLayer(marker);
             }
           });
           
-          // Add new marker
-          L.marker([lat, lng]).addTo(newMap);
+          // Add new temporary marker
+          const tempMarker = L.marker([lat, lng], {
+            icon: L.Icon.Default.prototype
+          }).addTo(newMap);
+          
+          // Remove the temporary marker from the refs since it's not permanent
+          setTimeout(() => {
+            if (newMap.hasLayer(tempMarker)) {
+              newMap.removeLayer(tempMarker);
+            }
+          }, 100);
         });
 
         setMap(newMap);
@@ -228,8 +217,8 @@ const LocationMap: React.FC<LocationMapProps> = ({ onLocationSelect, title, onCl
 
   const handleConfirm = () => {
     if (selectedLocation) {
-      // Use a default label since we only need coordinates
-      const label = `Location (${selectedLocation.lat.toFixed(6)}, ${selectedLocation.lng.toFixed(6)})`;
+      // Use place name if available, otherwise use coordinates
+      const label = placeName || `Location (${selectedLocation.lat.toFixed(6)}, ${selectedLocation.lng.toFixed(6)})`;
       onLocationSelect(selectedLocation.lat, selectedLocation.lng, label);
       onClose();
     }
@@ -282,9 +271,16 @@ const LocationMap: React.FC<LocationMapProps> = ({ onLocationSelect, title, onCl
         {selectedLocation && (
           <div className="mb-4 p-3 bg-blue-50 dark:bg-blue-900/20 rounded-lg">
             <p className="text-sm text-blue-800 dark:text-blue-200">
-              <strong>Selected Coordinates:</strong><br/>
-              Latitude: {selectedLocation.lat.toFixed(6)}<br/>
-              Longitude: {selectedLocation.lng.toFixed(6)}
+              <strong>Selected Location:</strong><br/>
+              {isLoadingPlaceName ? (
+                <span className="text-gray-600">Loading place name...</span>
+              ) : (
+                <span className="font-medium">{placeName}</span>
+              )}
+              <br/>
+              <span className="text-xs text-gray-600">
+                Coordinates: {selectedLocation.lat.toFixed(6)}, {selectedLocation.lng.toFixed(6)}
+              </span>
             </p>
           </div>
         )}
@@ -308,311 +304,82 @@ const LocationMap: React.FC<LocationMapProps> = ({ onLocationSelect, title, onCl
 
 // --- Main Component ---
 const BusRouteCRUD: React.FC = () => {
-  const [busRoutes, setBusRoutes] = useState<BusRoute[]>([]);
-  const [isModalOpen, setIsModalOpen] = useState(false);
-  const [modalMode, setModalMode] = useState<'add' | 'edit' | 'view'>('add');
-  const [selectedBusRoute, setSelectedBusRoute] = useState<BusRoute | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [isConfirmModalOpen, setIsConfirmModalOpen] = useState(false);
-  const [busRouteToDelete, setBusRouteToDelete] = useState<BusRoute | null>(null);
-  const [isMessageModalOpen, setIsMessageModalOpen] = useState(false);
-  const [messageModalData, setMessageModalData] = useState<{
-    type: 'success' | 'error' | 'warning' | 'info';
-    title: string;
-    message: string;
-  }>({ type: 'info', title: '', message: '' });
-  const [validationErrors, setValidationErrors] = useState<{[key: string]: string}>({});
-  const [currentPage, setCurrentPage] = useState(1);
-  const [itemsPerPage] = useState(10);
-  const [searchTerm, setSearchTerm] = useState('');
-  const [showActiveOnly, setShowActiveOnly] = useState(false);
-  
-  // Unassigned entities state
-  const [unassignedDrivers, setUnassignedDrivers] = useState<Driver[]>([]);
-  const [unassignedBuses, setUnassignedBuses] = useState<Bus[]>([]);
-  const [unassignedStudents, setUnassignedStudents] = useState<Student[]>([]);
-  const [loadingEntities, setLoadingEntities] = useState(false);
-  
   const { showSuccess, showError, showWarning, showInfo } = useToast();
+  
+  // Use the controller for all business logic
+  const {
+    // State
+    busRoutes,
+    loading,
+    validationErrors,
+    isModalOpen,
+    modalMode,
+    selectedBusRoute,
+    isConfirmModalOpen,
+    busRouteToDelete,
+    isMessageModalOpen,
+    messageModalData,
+    currentPage,
+    itemsPerPage,
+    searchTerm,
+    showActiveOnly,
+    filteredBusRoutes,
+    currentBusRoutes,
+    totalPages,
+    unassignedDrivers,
+    unassignedBuses,
+    unassignedStudents,
+    loadingEntities,
+    indexOfFirstItem,
+    indexOfLastItem,
 
-  const showMessageModal = (type: 'success' | 'error' | 'warning' | 'info', title: string, message: string) => {
-    if (isModalOpen) {
-      setMessageModalData({ type, title, message });
-      setIsMessageModalOpen(true);
-    } else {
-      switch (type) {
-        case 'success':
-          showSuccess(title, message);
-          break;
-        case 'error':
-          showError(title, message);
-          break;
-        case 'warning':
-          showWarning(title, message);
-          break;
-        case 'info':
-          showInfo(title, message);
-          break;
-      }
+    // Entity lookup data
+    allDrivers,
+    allBuses,
+    allStudents,
+
+    // Actions
+    handlePageChange,
+    handlePreviousPage,
+    handleNextPage,
+    handleSearchChange,
+    handleStatusFilterChange,
+    clearFilters,
+    handleAddClick,
+    handleEditClick,
+    handleViewClick,
+    handleModalClose,
+    handleFormSubmit,
+    handleDelete,
+    handleConfirmDelete,
+    handleCancelDelete,
+    handleRetryConnection,
+    showMessageModalWithType,
+
+    // Setters
+    setValidationErrors,
+    setIsModalOpen,
+    setIsConfirmModalOpen,
+    setBusRouteToDelete,
+    setIsMessageModalOpen,
+    setMessageModalData,
+  } = useBusRouteController((type, title, message) => {
+    // Simple message modal wrapper that uses toast for non-modal messages
+    switch (type) {
+      case 'success':
+        showSuccess(title, message);
+        break;
+      case 'error':
+        showError(title, message);
+        break;
+      case 'warning':
+        showWarning(title, message);
+        break;
+      case 'info':
+        showInfo(title, message);
+        break;
     }
-  };
-
-  const filteredBusRoutes = (Array.isArray(busRoutes) ? busRoutes : []).filter((route) => {
-    const matchesSearch = searchTerm === '' || 
-      route.routeName.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      route.startingPointName.toLowerCase().includes(searchTerm.toLowerCase());
-    const matchesStatusFilter = !showActiveOnly || route.status === 'ACTIVE';
-    return matchesSearch && matchesStatusFilter;
   });
-
-  const indexOfLastItem = currentPage * itemsPerPage;
-  const indexOfFirstItem = indexOfLastItem - itemsPerPage;
-  const currentBusRoutes = filteredBusRoutes.slice(indexOfFirstItem, indexOfLastItem);
-  const totalPages = Math.ceil(filteredBusRoutes.length / itemsPerPage);
-
-  const handlePageChange = (pageNumber: number) => {
-    setCurrentPage(pageNumber);
-  };
-
-  const handlePreviousPage = () => {
-    if (currentPage > 1) {
-      setCurrentPage(currentPage - 1);
-    } else {
-      showMessageModal('info', 'Already at First Page', 'You are already viewing the first page of results.');
-    }
-  };
-
-  const handleNextPage = () => {
-    if (currentPage < totalPages) {
-      setCurrentPage(currentPage + 1);
-    } else {
-      showMessageModal('info', 'Already at Last Page', 'You are already viewing the last page of results.');
-    }
-  };
-
-  const resetPagination = () => {
-    setCurrentPage(1);
-  };
-
-  const handleSearchChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const newSearchTerm = e.target.value;
-    setSearchTerm(newSearchTerm);
-    resetPagination();
-    if (newSearchTerm && newSearchTerm.length >= 3) {
-      showMessageModal('info', 'Searching', `Searching for routes matching "${newSearchTerm}"...`);
-    }
-    if (newSearchTerm && newSearchTerm.length >= 3) {
-      setTimeout(() => {
-        const filtered = (Array.isArray(busRoutes) ? busRoutes : []).filter((route) => 
-          route.routeName.toLowerCase().includes(newSearchTerm.toLowerCase()) ||
-          route.startingPointName.toLowerCase().includes(newSearchTerm.toLowerCase())
-        );
-        if (filtered.length === 0) {
-          showMessageModal('warning', 'No Results', `No routes found matching "${newSearchTerm}".`);
-        }
-      }, 500);
-    }
-  };
-
-  const handleStatusFilterChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const isChecked = e.target.checked;
-    setShowActiveOnly(isChecked);
-    resetPagination();
-    if (isChecked) {
-      showMessageModal('info', 'Filter Applied', 'Showing only active routes.');
-      setTimeout(() => {
-        const activeRoutes = (Array.isArray(busRoutes) ? busRoutes : []).filter(route => route.status === 'ACTIVE');
-        if (activeRoutes.length === 0) {
-          showMessageModal('warning', 'No Active Routes', 'No routes are currently active.');
-        }
-      }, 500);
-    } else {
-      showMessageModal('info', 'Filter Removed', 'Showing all routes.');
-    }
-  };
-
-  const clearFilters = () => {
-    setSearchTerm('');
-    setShowActiveOnly(false);
-    resetPagination();
-    
-  };
-
-  const fetchBusRoutes = async () => {
-    try {
-      setLoading(true);
-      const response = await apiClient.get<{ success: boolean; message: BusRoute[] }>('/bus-routes');
-      if (response.data && response.data.success) {
-        // Ensure we always set an array
-        const routes = Array.isArray(response.data.message) ? response.data.message : [];
-        setBusRoutes(routes);
-        resetPagination();
-        showMessageModal('success', 'Data Loaded', `Successfully loaded ${routes.length} routes.`);
-      } else {
-        setBusRoutes([]);
-        showMessageModal('warning', 'No Data', 'No routes found or invalid response format.');
-      }
-    } catch (error: any) {
-      setBusRoutes([]); // Set empty array on error
-      if (error.code === 'ERR_NETWORK') {
-        showMessageModal('error', 'Connection Error', 'Cannot connect to API server. Please ensure the server is running.');
-      } else if (error.response) {
-        showMessageModal('error', 'API Error', `${error.response.status} - ${error.response.data?.message || 'Unknown error'}`);
-      } else {
-        showMessageModal('error', 'Error', 'Could not fetch route data. Please check the API connection.');
-      }
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const fetchUnassignedEntities = async () => {
-    try {
-      setLoadingEntities(true);
-      
-      // Fetch all drivers and filter for unassigned ones
-      const driversResponse = await apiClient.get<{ success: boolean; message: Driver[] }>('/drivers');
-      if (driversResponse.data && driversResponse.data.success) {
-        const unassignedDrivers = driversResponse.data.message.filter((driver: any) => !driver.isAssigned);
-        setUnassignedDrivers(unassignedDrivers);
-      }
-      
-      // Fetch all buses and filter for unassigned ones
-      const busesResponse = await apiClient.get<{ success: boolean; message: Bus[] }>('/buses');
-      if (busesResponse.data && busesResponse.data.success) {
-        const unassignedBuses = busesResponse.data.message.filter((bus: any) => !bus.isAssigned);
-        setUnassignedBuses(unassignedBuses);
-      }
-      
-      // Fetch all students and filter for unassigned ones
-      const studentsResponse = await apiClient.get<{ success: boolean; message: Student[] }>('/students');
-      if (studentsResponse.data && studentsResponse.data.success) {
-        const unassignedStudents = studentsResponse.data.message.filter((student: any) => !student.isAssigned);
-        setUnassignedStudents(unassignedStudents);
-      }
-      
-    } catch (error: any) {
-      console.error('Error fetching entities:', error);
-      showMessageModal('warning', 'Assignment Data', 'Could not load assignment options. You can still create the route.');
-    } finally {
-      setLoadingEntities(false);
-    }
-  };
-
-  useEffect(() => {
-    fetchBusRoutes();
-    fetchUnassignedEntities();
-  }, []);
-
-  const handleAddClick = () => {
-    showMessageModal('info', 'Adding New Route', 'Opening form to add a new bus route...');
-    setModalMode('add');
-    setSelectedBusRoute(null);
-    setValidationErrors({});
-    setIsModalOpen(true);
-  };
-
-  const handleEditClick = (busRoute: BusRoute) => {
-    showMessageModal('info', 'Editing Route', `Opening edit form for ${busRoute.routeName}...`);
-    setModalMode('edit');
-    setSelectedBusRoute(busRoute);
-    setValidationErrors({});
-    setIsModalOpen(true);
-  };
-
-  const handleViewClick = (busRoute: BusRoute) => {
-    showMessageModal('info', 'Viewing Route Details', `Opening details for ${busRoute.routeName}...`);
-    setModalMode('view');
-    setSelectedBusRoute(busRoute);
-    setValidationErrors({});
-    setIsModalOpen(true);
-  };
-
-  const handleDeleteClick = async (busRouteId: number) => {
-    const busRoute = busRoutes.find(s => s.id === busRouteId);
-    if (busRoute) {
-      setBusRouteToDelete(busRoute);
-      setIsConfirmModalOpen(true);
-    }
-  };
-
-  const handleConfirmDelete = async () => {
-    if (busRouteToDelete) {
-      try {
-        await apiClient.delete(`/bus-route/delete/${busRouteToDelete.id}`);
-        showMessageModal('success', 'Route Deleted', 'Bus route has been successfully deleted.');
-        fetchBusRoutes();
-      } catch (error) {
-        showMessageModal('error', 'Delete Failed', 'Failed to delete bus route. Please try again.');
-      }
-    }
-    setIsConfirmModalOpen(false);
-    setBusRouteToDelete(null);
-  };
-
-  const handleCancelDelete = () => {
-    showMessageModal('info', 'Delete Cancelled', 'Route deletion was cancelled.');
-    setIsConfirmModalOpen(false);
-    setBusRouteToDelete(null);
-  };
-
-  const handleModalClose = () => {
-    if (modalMode === 'add') {
-      showMessageModal('info', 'Add Cancelled', 'Adding new route was cancelled.');
-    } else if (modalMode === 'edit') {
-      showMessageModal('info', 'Edit Cancelled', 'Route editing was cancelled.');
-    }
-    setIsModalOpen(false);
-    setSelectedBusRoute(null);
-    setValidationErrors({});
-  };
-
-  const handleFormSubmit = async (formData: BusRouteFormData, busRouteId?: number) => {
-    try {
-      const payload = {
-        ...formData,
-        startLat: parseFloat(formData.startLat),
-        endLng: parseFloat(formData.endLng),
-      };
-
-      if (modalMode === 'add') {
-        await apiClient.post('/bus-route', payload);
-        showMessageModal('success', 'Route Added', 'New bus route has been successfully added.');
-      } else if (busRouteId) {
-        await apiClient.patch(`/bus-route/update/${busRouteId}`, payload);
-        showMessageModal('success', 'Route Updated', 'Bus route information has been successfully updated.');
-      }
-      fetchBusRoutes();
-      handleModalClose();
-    } catch (error: any) {
-      if (error.response) {
-        const responseData = error.response.data;
-        if (responseData.errors && Array.isArray(responseData.errors)) {
-          const errors: {[key: string]: string} = {};
-          responseData.errors.forEach((validationError: any) => {
-            const fieldName = validationError.path?.[0] || 'field';
-            const errorMessage = validationError.message || 'Validation error';
-            errors[fieldName] = errorMessage;
-          });
-          setValidationErrors(errors);
-          return;
-        } else {
-          const errorMessage = responseData?.message || responseData?.error || 'Unknown error occurred';
-          showMessageModal('error', `${modalMode === 'add' ? 'Add' : 'Update'} Failed`, errorMessage);
-        }
-      } else if (error.code === 'ERR_NETWORK') {
-        showMessageModal('error', 'Network Error', 'Cannot connect to server. Please check your connection.');
-      } else {
-        showMessageModal('error', `${modalMode === 'add' ? 'Add' : 'Update'} Failed`, 'Please try again.');
-      }
-      setValidationErrors({});
-    }
-  };
-
-  const handleRetryConnection = () => {
-    showMessageModal('info', 'Retrying Connection', 'Attempting to reconnect to the server...');
-    fetchBusRoutes();
-  };
 
   return (
     <div className="p-2">
@@ -702,6 +469,7 @@ const BusRouteCRUD: React.FC = () => {
                 <th scope="col" className="px-6 py-3">Route Name</th>
                 <th scope="col" className="px-6 py-3">Starting Point</th>
                 <th scope="col" className="px-6 py-3">Checkpoints</th>
+                <th scope="col" className="px-6 py-3">Assignments</th>
                 <th scope="col" className="px-6 py-3">Status</th>
                 <th scope="col" className="px-6 py-3 text-right">Actions</th>
               </tr>
@@ -727,6 +495,39 @@ const BusRouteCRUD: React.FC = () => {
                     </span>
                   </td>
                   <td className="px-6 py-4">
+                    {route.routeAssignment && route.routeAssignment.length > 0 ? (
+                      <div className="space-y-1">
+                        {route.routeAssignment.map((assignment, index) => {
+                          const bus = allBuses[assignment.busId];
+                          const driver = allDrivers[assignment.driverId];
+                          const studentCount = assignment.students?.length || 0;
+                          
+                          return (
+                            <div key={index} className="text-xs">
+                              <div className="flex items-center gap-1">
+                                <FiUserCheck className="text-green-500" />
+                                <span className="text-gray-600 dark:text-gray-400">
+                                  {studentCount} students
+                                </span>
+                              </div>
+                              <div className="text-xs text-gray-500 dark:text-gray-500">
+                                {bus ? bus.busName : `Bus: ${assignment.busId}`}
+                              </div>
+                              <div className="text-xs text-gray-500 dark:text-gray-500">
+                                {driver ? driver.name : `Driver: ${assignment.driverId}`}
+                              </div>
+                              <div className="text-xs text-gray-500 dark:text-gray-500">
+                                {assignment.assignedDate} - {assignment.endDate || 'Ongoing'}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <span className="text-xs text-gray-500 dark:text-gray-400">No assignments</span>
+                    )}
+                  </td>
+                  <td className="px-6 py-4">
                     <span className={`px-2 py-1 rounded-full text-xs font-medium ${getStatusColor(route.status)}`}>
                       {route.status}
                     </span>
@@ -734,7 +535,7 @@ const BusRouteCRUD: React.FC = () => {
                   <td className="px-6 py-4 text-right">
                     <button onClick={() => handleEditClick(route)} className="p-2 hover:bg-gray-200 dark:hover:bg-gray-700 rounded-full mr-2"><FiEdit /></button>
                     <button onClick={() => handleViewClick(route)} className="p-2 hover:bg-gray-200 dark:hover:bg-gray-700 rounded-full mr-2"><FiEye /></button>
-                    <button onClick={() => handleDeleteClick(route.id)} className="p-2 text-red-500 hover:bg-red-100 dark:hover:bg-red-900/50 rounded-full"><FiTrash2 /></button>
+                    <button onClick={() => handleDelete(route.id)} className="p-2 text-red-500 hover:bg-red-100 dark:hover:bg-red-900/50 rounded-full"><FiTrash2 /></button>
                   </td>
                 </tr>
               ))}
@@ -818,13 +619,16 @@ const BusRouteCRUD: React.FC = () => {
           busRoute={selectedBusRoute}
           onClose={handleModalClose}
           onSubmit={handleFormSubmit}
-          showWarning={(title: string, message?: string) => showMessageModal('warning', title, message || '')}
+          showWarning={(title: string, message?: string) => showMessageModalWithType('warning', title, message || '')}
           validationErrors={validationErrors}
           setValidationErrors={setValidationErrors}
           unassignedDrivers={unassignedDrivers}
           unassignedBuses={unassignedBuses}
           unassignedStudents={unassignedStudents}
           loadingEntities={loadingEntities}
+          allDrivers={allDrivers}
+          allBuses={allBuses}
+          allStudents={allStudents}
         />
       )}
 
@@ -865,9 +669,12 @@ interface BusRouteModalProps {
   unassignedBuses: Bus[];
   unassignedStudents: Student[];
   loadingEntities: boolean;
+  allDrivers: {[key: string]: Driver};
+  allBuses: {[key: string]: Bus};
+  allStudents: {[key: string]: Student};
 }
 
-const BusRouteModal: React.FC<BusRouteModalProps> = ({ mode, busRoute, onClose, onSubmit, showWarning, validationErrors, setValidationErrors, unassignedDrivers, unassignedBuses, unassignedStudents, loadingEntities }) => {
+const BusRouteModal: React.FC<BusRouteModalProps> = ({ mode, busRoute, onClose, onSubmit, showWarning, validationErrors, setValidationErrors, unassignedDrivers, unassignedBuses, unassignedStudents, loadingEntities, allDrivers, allBuses, allStudents }) => {
   const [formData, setFormData] = useState<BusRouteFormData>(busRoute ? { 
     routeName: busRoute.routeName,
     startLat: busRoute.startLat?.toString() || '',
@@ -900,6 +707,64 @@ const BusRouteModal: React.FC<BusRouteModalProps> = ({ mode, busRoute, onClose, 
   // Map modal states
   const [showStartMap, setShowStartMap] = useState(false);
   const [showCheckpointMap, setShowCheckpointMap] = useState(false);
+
+  // Prepare existing markers for map display
+  const getExistingMarkers = () => {
+    const markers = [];
+    
+    // Add starting point if coordinates are set
+    if (formData.startLat && formData.endLng) {
+      markers.push({
+        lat: parseFloat(formData.startLat),
+        lng: parseFloat(formData.endLng),
+        label: formData.startingPointName || 'Starting Point',
+        type: 'start' as const
+      });
+    }
+    
+    // Add checkpoints
+    formData.checkpoints.forEach((checkpoint, index) => {
+      markers.push({
+        lat: checkpoint.lat,
+        lng: checkpoint.lng,
+        label: checkpoint.label,
+        type: 'checkpoint' as const
+      });
+    });
+    
+    return markers;
+  };
+
+  // Get all route points including the loop back to start
+  const getAllRoutePoints = () => {
+    const points = [];
+    
+    // Add starting point
+    if (formData.startLat && formData.endLng) {
+      points.push({
+        lat: parseFloat(formData.startLat),
+        lng: parseFloat(formData.endLng)
+      });
+    }
+    
+    // Add checkpoints
+    formData.checkpoints.forEach((checkpoint) => {
+      points.push({
+        lat: checkpoint.lat,
+        lng: checkpoint.lng
+      });
+    });
+    
+    // Add starting point again to complete the loop
+    if (formData.startLat && formData.endLng) {
+      points.push({
+        lat: parseFloat(formData.startLat),
+        lng: parseFloat(formData.endLng)
+      });
+    }
+    
+    return points;
+  };
 
   const renderField = (name: string, label: string, type: string = 'text', required: boolean = true) => {
     const hasError = validationErrors[name];
@@ -1094,9 +959,9 @@ const BusRouteModal: React.FC<BusRouteModalProps> = ({ mode, busRoute, onClose, 
                     </div>
                     <div>
                       <span className="text-xs text-gray-500 dark:text-gray-400">Destination</span>
-                      <p className="text-sm font-medium text-gray-800 dark:text-white">Same as starting point</p>
-                      {busRoute?.endLng && (
-                        <p className="text-xs text-gray-400">({busRoute.endLng.toFixed(6)})</p>
+                      <p className="text-sm font-medium text-gray-800 dark:text-white">Same as starting point (Loop Route)</p>
+                      {busRoute?.startLat && busRoute?.endLng && (
+                        <p className="text-xs text-gray-400">({busRoute.startLat.toFixed(6)}, {busRoute.endLng.toFixed(6)})</p>
                       )}
                     </div>
                   </div>
@@ -1140,6 +1005,76 @@ const BusRouteModal: React.FC<BusRouteModalProps> = ({ mode, busRoute, onClose, 
                         </div>
                       </div>
                     ))}
+                  </div>
+                </div>
+              )}
+
+              {busRoute?.routeAssignment && busRoute.routeAssignment.length > 0 && (
+                <div className="bg-white dark:bg-gray-700 rounded-lg p-4 border border-gray-200 dark:border-gray-600">
+                  <h4 className="text-sm font-semibold text-gray-700 dark:text-gray-300 mb-3 uppercase tracking-wide">Route Assignments</h4>
+                  <div className="space-y-3">
+                    {busRoute.routeAssignment.map((assignment, index) => {
+                      const bus = allBuses[assignment.busId];
+                      const driver = allDrivers[assignment.driverId];
+                      const assignedStudents = assignment.students?.map(studentId => allStudents[studentId]).filter(Boolean) || [];
+                      
+                      return (
+                        <div key={index} className="p-3 bg-gray-50 dark:bg-gray-600 rounded border">
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                            <div>
+                              <h5 className="text-sm font-medium text-gray-800 dark:text-white mb-2">Assignment #{index + 1}</h5>
+                              <div className="space-y-1">
+                                <div>
+                                  <span className="text-xs text-gray-500 dark:text-gray-400">Bus:</span>
+                                  <p className="text-sm font-medium text-gray-800 dark:text-white">
+                                    {bus ? `${bus.busName} (${bus.plateNumber})` : `Bus ID: ${assignment.busId}`}
+                                  </p>
+                                </div>
+                                <div>
+                                  <span className="text-xs text-gray-500 dark:text-gray-400">Driver:</span>
+                                  <p className="text-sm font-medium text-gray-800 dark:text-white">
+                                    {driver ? `${driver.name} (${driver.licenseNumber})` : `Driver ID: ${assignment.driverId}`}
+                                  </p>
+                                </div>
+                                <div>
+                                  <span className="text-xs text-gray-500 dark:text-gray-400">Students:</span>
+                                  <p className="text-sm font-medium text-gray-800 dark:text-white">
+                                    {assignedStudents.length} assigned
+                                  </p>
+                                  {assignedStudents.length > 0 && (
+                                    <div className="mt-1 space-y-1">
+                                      {assignedStudents.map((student, idx) => (
+                                        <div key={idx} className="text-xs text-gray-600 dark:text-gray-400 pl-2">
+                                          • {student.name} ({student.studentId})
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                            <div>
+                              <div className="space-y-1">
+                                <div>
+                                  <span className="text-xs text-gray-500 dark:text-gray-400">Assigned Date:</span>
+                                  <p className="text-sm font-medium text-gray-800 dark:text-white">{assignment.assignedDate}</p>
+                                </div>
+                                <div>
+                                  <span className="text-xs text-gray-500 dark:text-gray-400">End Date:</span>
+                                  <p className="text-sm font-medium text-gray-800 dark:text-white">{assignment.endDate || 'Ongoing'}</p>
+                                </div>
+                                <div>
+                                  <span className="text-xs text-gray-500 dark:text-gray-400">Status:</span>
+                                  <span className={`px-2 py-1 rounded-full text-xs font-medium ${getStatusColor(assignment.assignmentStatus)}`}>
+                                    {assignment.assignmentStatus}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -1193,11 +1128,12 @@ const BusRouteModal: React.FC<BusRouteModalProps> = ({ mode, busRoute, onClose, 
                     <p className="text-xs text-red-600 dark:text-red-400 mt-1">{validationErrors.startingPointName}</p>
                   )}
                 </div>
-                {/* Starting Location Coordinates */}
+                {/* Starting/Destination Location Coordinates */}
                 <div>
                   <label className="block text-xs font-medium mb-1 text-gray-700 dark:text-gray-300">
-                    Starting Location Coordinates *
+                    Starting & Destination Location Coordinates *
                   </label>
+                  <p className="text-xs text-gray-500 mb-2">This location will be both the starting point and final destination (loop route)</p>
                   <div className="grid grid-cols-2 gap-2">
                     <div>
                       <label className="block text-xs text-gray-500 mb-1">Latitude</label>
@@ -1234,7 +1170,7 @@ const BusRouteModal: React.FC<BusRouteModalProps> = ({ mode, busRoute, onClose, 
                       onClick={() => setShowStartMap(true)}
                       className="px-3 py-1.5 text-xs flex items-center gap-1"
                     >
-                      <FiMap /> Select Location on Map
+                      <FiMap /> Select Starting/Destination Point
                     </Button>
                   </div>
                   {formData.startLat && formData.endLng && (
@@ -1279,6 +1215,7 @@ const BusRouteModal: React.FC<BusRouteModalProps> = ({ mode, busRoute, onClose, 
               {/* Checkpoints Section */}
               <div className="bg-gray-50 dark:bg-gray-700/50 rounded-lg p-4">
                 <h4 className="text-sm font-semibold text-gray-700 dark:text-gray-300 mb-3 uppercase tracking-wide">Route Checkpoints</h4>
+                <p className="text-xs text-gray-500 mb-3">Add intermediate stops. The route will automatically return to the starting point after the last checkpoint.</p>
                 
                 {/* Add New Checkpoint */}
                 <div className="grid grid-cols-1 md:grid-cols-5 gap-3 mb-4">
@@ -1523,6 +1460,7 @@ const BusRouteModal: React.FC<BusRouteModalProps> = ({ mode, busRoute, onClose, 
           title="Select Starting Point"
           onLocationSelect={handleStartLocationSelect}
           onClose={() => setShowStartMap(false)}
+          existingMarkers={getExistingMarkers()}
         />
       )}
 
@@ -1531,6 +1469,7 @@ const BusRouteModal: React.FC<BusRouteModalProps> = ({ mode, busRoute, onClose, 
           title="Select Checkpoint Location"
           onLocationSelect={handleCheckpointLocationSelect}
           onClose={() => setShowCheckpointMap(false)}
+          existingMarkers={getExistingMarkers()}
         />
       )}
     </>
@@ -1560,7 +1499,8 @@ export const BusRouteConfirmation: React.FC<BusRouteConfirmationProps> = ({ rout
     lng: parseFloat(routeData.endLng)
   };
   const checkpoints = routeData.checkpoints || [];
-  const allPoints = [start, ...checkpoints.map(cp => ({ lat: cp.lat, lng: cp.lng }))];
+  // Create loop route: start -> checkpoints -> start
+  const allPoints = [start, ...checkpoints.map(cp => ({ lat: cp.lat, lng: cp.lng })), start];
 
   const [routeLine, setRouteLine] = useState<any[]>([]);
   const [loadingRoute, setLoadingRoute] = useState(false);
@@ -1610,6 +1550,7 @@ export const BusRouteConfirmation: React.FC<BusRouteConfirmationProps> = ({ rout
       <div className="ml-8 mb-2">
         <p><b>Name:</b> {routeData.routeName}</p>
         <p><b>Starting Point:</b> {routeData.startingPointName} ({routeData.startLat}, {routeData.endLng})</p>
+        <p><b>Destination:</b> Same as starting point (Loop Route)</p>
         <p><b>Status:</b> {routeData.status}</p>
       </div>
       <hr className="my-4 border-gray-200 dark:border-gray-700" />
@@ -1665,7 +1606,30 @@ export const BusRouteConfirmation: React.FC<BusRouteConfirmationProps> = ({ rout
             {loadingRoute ? (
               <></>
             ) : (
-              <Polyline positions={routeLine} color="blue" />
+              <>
+                <Polyline positions={routeLine} color="blue" />
+                {/* Add a special marker for the return to start */}
+                {checkpoints.length > 0 && (
+                  <Marker 
+                    position={start} 
+                    icon={new L.Icon({
+                      iconUrl: 'https://cdn.jsdelivr.net/gh/pointhi/leaflet-color-markers@master/img/marker-icon-green.png',
+                      shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-shadow.png',
+                      iconSize: [25, 41],
+                      iconAnchor: [12, 41],
+                      popupAnchor: [1, -34],
+                      shadowSize: [41, 41]
+                    })}
+                  >
+                    <Popup>
+                      <div className="text-sm">
+                        <p><strong>Return to Start</strong></p>
+                        <p>Final destination (Loop complete)</p>
+                      </div>
+                    </Popup>
+                  </Marker>
+                )}
+              </>
             )}
           </MapContainer>
           {loadingRoute && (
